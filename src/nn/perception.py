@@ -1,16 +1,31 @@
 from functools import partial
-from typing import Literal
-
 import jax
 import jax.numpy as jnp
 import equinox.nn as nn
 from jaxtyping import Array
 
 
-# def conv2d(inputs, kernel):
-#     inputs = jnp.pad(inputs, pad_width=1, mode='wrap')
-#     return jax.scipy.signal.convolve2d(inputs, kernel, mode='valid')
-conv2d = partial(jax.scipy.signal.convolve2d, mode='same')
+def conv2d_wrapped(inputs, kernel):
+    inputs = jnp.pad(inputs, pad_width=1, mode='wrap')
+    return jax.scipy.signal.convolve2d(inputs, kernel, mode='valid')
+
+
+def conv2d_same_cardinal(inputs, kernel):
+    inputs = jnp.pad(inputs, pad_width=1, mode='constant')
+    #NOTE: we apply this per channel, so the row dimension is the first.
+    inputs = inputs.at[0].set(-1)
+    inputs = inputs.at[-1].set(-2)
+    inputs = inputs.at[:, 0].set(-3)
+    inputs = inputs.at[:, -1].set(-4)
+    return jax.scipy.signal.convolve2d(inputs, kernel, mode='valid')
+
+
+def conv2d_same_inout(inputs, kernel):
+    inputs = jnp.pad(inputs, pad_width=1, mode='constant', constant_values=-1)
+    return jax.scipy.signal.convolve2d(inputs, kernel, mode='valid')
+
+
+conv2d_same = partial(jax.scipy.signal.convolve2d, mode='same')
 
 #------------------------------------------ Kernels ----------------------------------------------
 
@@ -32,11 +47,11 @@ laplace = jnp.array([
 #------------------------------------ Perception functions ---------------------------------------
 
 def sobel_perception(inputs: Array, use_laplace=False, key=None):
-    x_conv = jax.vmap(conv2d, in_axes=(0, None))(inputs, sobel_x)
-    y_conv = jax.vmap(conv2d, in_axes=(0, None))(inputs, sobel_y)
+    x_conv = jax.vmap(conv2d_same, in_axes=(0, None))(inputs, sobel_x)
+    y_conv = jax.vmap(conv2d_same, in_axes=(0, None))(inputs, sobel_y)
 
     if use_laplace:
-        state_lap = jax.vmap(conv2d, in_axes=(0, None))(inputs, laplace)
+        state_lap = jax.vmap(conv2d_same, in_axes=(0, None))(inputs, laplace)
         features = [inputs, x_conv, y_conv, state_lap]
 
     else:
@@ -48,15 +63,15 @@ def sobel_perception(inputs: Array, use_laplace=False, key=None):
 def steerable_perception(inputs: Array, use_laplace=False, key=None):
     state, angle = inputs[:-1], inputs[-1:]
 
-    x_conv = jax.vmap(conv2d, in_axes=(0, None))(state, sobel_x)
-    y_conv = jax.vmap(conv2d, in_axes=(0, None))(state, sobel_y)
+    x_conv = jax.vmap(conv2d_same, in_axes=(0, None))(state, sobel_x)
+    y_conv = jax.vmap(conv2d_same, in_axes=(0, None))(state, sobel_y)
 
     c, s = jnp.cos(angle), jnp.sin(angle)
 
     rot_grad = jnp.concat([x_conv * c + y_conv * s, y_conv * c - x_conv * s], axis=0)
 
     if use_laplace:
-        state_lap = jax.vmap(conv2d, in_axes=(0, None))(state, laplace)
+        state_lap = jax.vmap(conv2d_same, in_axes=(0, None))(state, laplace)
         features = [state, rot_grad, state_lap]
     else:
         features = [state, rot_grad]
@@ -64,9 +79,19 @@ def steerable_perception(inputs: Array, use_laplace=False, key=None):
     return jnp.concat(features, axis=0)
 
 
-def laplace_perception(inputs: Array, key=None):
+def laplace_perception(inputs: Array, key=None, kernel_type='wrapped'):
+    if kernel_type == 'wrapped':
+        conv2d = conv2d_wrapped
+    if kernel_type == 'same-inout':
+        conv2d = conv2d_same_inout
+    if kernel_type == 'same-cardinal':
+        conv2d = conv2d_same_cardinal
     x = jax.vmap(conv2d, in_axes=(0, None))(inputs, laplace)
     return jnp.concat([inputs, x], axis=0)
+
+
+def identity_perception(inputs: Array, key=None):
+    return inputs
 
 
 #------------------------------------ Perception initialisation ----------------------------------
@@ -76,9 +101,15 @@ def init_perception(
     state_size,
     key=None
 ):
-    if 'sobel' in perception_type:
+    if perception_type in (None, 'none', 'identity'):
+        return identity_perception
+    elif 'sobel' in perception_type:
         return partial(sobel_perception, use_laplace='with-laplace' in perception_type)
-    elif perception_type == 'laplace':
+    elif perception_type == 'laplace-same-inout':
+        return partial(laplace_perception, kernel_type='same-inout')
+    elif perception_type == 'laplace-same-cardinal':
+        return partial(laplace_perception, kernel_type='same-cardinal')
+    elif perception_type in ('laplace', 'laplace-wrapped'):
         return laplace_perception
     elif perception_type == 'learned':
         assert key is not None

@@ -48,3 +48,4 @@ def plot_examples(a, w=None, format='NCHW', ax=None):
     strip(ax)
     return fig
 
+

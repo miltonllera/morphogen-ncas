@@ -99,7 +99,7 @@ def filter_put(pytree: PyTree, sharding: jax.sharding.NamedSharding):
 def init_wandb(mode='online', **kwargs):
     return wandb.init(
         entity="mlle",
-        project="siren_nca",
+        project="mnca",
         name=get_run_name(kwargs),
         mode=mode,
         config=kwargs,
@@ -109,12 +109,7 @@ def init_wandb(mode='online', **kwargs):
 def get_run_name(config) -> str:
     folder = Path(config['save_folder'])
     parts = folder.parts[-2:]
-
-    if parts[1].isdecimal():
-        name = '_'.join(parts)
-    else:
-        name = parts[1]
-
+    name = '_'.join(parts)
     return name
 
 

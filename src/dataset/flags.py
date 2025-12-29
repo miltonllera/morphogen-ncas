@@ -13,7 +13,7 @@ def to_onehot(c, num_classes):
 
 
 class FlagDataset(RandomAccessDataSource):
-    def __init__(self, flags='all', size=(32, 32)):
+    def __init__(self, flags: str | list[str] = 'all', size=(32, 32)):
         if flags == 'all':
             flags = [(f(size[0]), c) for (c, f) in flag_gen_functions.items()]
         else:

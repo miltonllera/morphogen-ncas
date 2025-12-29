@@ -34,7 +34,7 @@ def run_ca(
 
         conditioning_vector = conditioning_fn(cell_states, key=c_key)
         perception = perception_fn(cell_states, conditioning_vector, key=p_key)
-        updated_states = update_fn(cell_states, perception, key=u_key)
+        updated_states = update_fn(cell_states, perception, key=u_key, step=step)
 
         cell_states = lax.select(step >= num_dev_steps, cell_states, updated_states)
 

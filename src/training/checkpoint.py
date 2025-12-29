@@ -33,6 +33,7 @@ class CheckpointManager:
         self.manager = ocp.CheckpointManager(
             directory=self.run_dir / "checkpoints",
             options=ocp.CheckpointManagerOptions(
+                step_prefix='best' if best_fn is not None else 'periodic',
                 max_to_keep=max_checkpoints,
                 save_interval_steps=save_freq,
                 best_fn=_best_fn,
@@ -51,6 +52,7 @@ class CheckpointManager:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         if not self.manager.directory.exists() or reset:
             ocp.test_utils.erase_and_create_empty(self.manager.directory)
+            self.manager.reload()
 
     def save(self, step: int, model: PyTree, metrics: dict[str, float] | None = None):
         if self.frozen:
@@ -64,6 +66,7 @@ class CheckpointManager:
         )
 
     def restore(self, step: int, abstract_pytree: PyTree):
+        self.manager.wait_until_finished()
         params, static = eqx.partition(abstract_pytree, eqx.is_array)
         params = self.manager.restore(
             step, args=ocp.args.StandardRestore(params) # type: ignore
@@ -71,6 +74,7 @@ class CheckpointManager:
         return eqx.combine(params, static)
 
     def best_ckpt(self, abstract_pytree: PyTree):
+        self.manager.wait_until_finished()
         step = self.manager.best_step()
         if step is None:
             raise RuntimeError("No checkpoint to load.")

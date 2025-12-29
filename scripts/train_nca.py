@@ -1,4 +1,5 @@
 import argparse
+import json
 import logging
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import jax.random as jr
 import jax.numpy as jnp
 import equinox as eqx
 import optax
+import matplotlib.pyplot as plt
 from grain import DataLoader
 from grain.samplers import IndexSampler
 from grain.transforms import Batch
@@ -16,8 +18,8 @@ from typing import Callable
 from jaxtyping import Array, Float, PyTree
 
 from src.dataset.flags import FlagDataset
-from src.model.pm_nca import SIREN_NCA
-from src.nn.backbone import init_backbone
+from src.dataset.emojis import EmojiDataset
+from src.model.nca import NCA
 from src.training.checkpoint import CheckpointManager
 from src.training.scheduler import cyclic_linear_schedule
 from src.visualisation.utils import plot_examples
@@ -38,13 +40,20 @@ _logger.setLevel(logging.INFO)
 
 def main(
     dataset_name: str,
-    latent_size: int,
-    siren_width: int,
-    siren_depth: int,
+    dataset_path: Path,
+    targets: list[str] | str,
+    target_size: int,
+    pad_width: int,
     hidden_state: int,
+    init_type: str,
+    perception_type: str,
+    morphogen_type: str | list[str],
+    morphogen_params: dict | None,
     update_width: int,
     update_depth: int,
-    dev_steps: int | tuple[int, int],
+    update_prob: float,
+    dev_steps: tuple[int, ...],
+    growing: bool,
     batch_size: int,
     training_iters: int,
     val_freq: int,
@@ -55,10 +64,17 @@ def main(
     schedule_half_cycle: int = 2000,
     cycle_scale: float = 1.0,
     save_folder: str | Path = 'data/logs/temp',
+    decay_t_min: float = 0.0,
+    decay_tau: float | None = None,
+    morphogen_noise: float = 0.0,
+    morphogen_noise_mode: str = 'step',
     seed: int | None = None,
     *,
     run,
 ):
+    config = {k: v for k, v in locals().items() if k != 'run'}
+    config['model_type'] = 'nca'
+
     # setup
     rng, jax_key = seed_everything(seed)
 
@@ -66,90 +82,88 @@ def main(
     _logger.info("Loading dataset...")
 
     if dataset_name == 'flags':
-        dataset = FlagDataset('all', (32, 32))
+        target_shape = target_size, target_size
+        train_ds = val_ds = FlagDataset(targets, target_shape)
+    elif dataset_name == 'emojis':
+        target_shape = target_size, target_size
+        pad_shape = pad_width, pad_width
+        train_ds = val_ds = EmojiDataset(dataset_path, targets, target_shape, pad_shape)
     else:
         raise NotImplementedError()
 
     train_loader = DataLoader(
-        data_source=dataset,
+        data_source=train_ds,
         operations=[Batch(batch_size, drop_remainder=True)],
-        sampler=IndexSampler(len(dataset), shuffle=True, seed=rng.choice(2 ** 32 - 1))
+        sampler=IndexSampler(len(train_ds), shuffle=True, seed=rng.choice(2 ** 32 - 1))
     )
 
     val_loader = DataLoader(
-        data_source=dataset,
+        data_source=val_ds,
         operations=[Batch(1)],
-        sampler=IndexSampler(len(dataset), shuffle=False, num_epochs=1)
+        sampler=IndexSampler(len(val_ds), shuffle=False, num_epochs=1)
     )
 
     # Initializing model
     _logger.info("Done. Initialising model...")
 
-    input_shape = dataset.input_shape
-    encoder_backbone = init_backbone(input_shape, latent_size, variant='flag', key=jax_key)
-    pm_nca = SIREN_NCA(
-        input_shape=input_shape,
-        encoder_backbone=encoder_backbone,
-        latent_size=latent_size,
-        siren_width=siren_width,
-        siren_depth=siren_depth,
-        nca_hidden_size=hidden_state,
-        perception_type='sobel-with-laplace',
+    input_shape = train_ds.input_shape
+    nca = NCA(
+        n_targets=len(train_ds),
+        target_shape=input_shape,
+        hidden_size=hidden_state,
+        init_type=init_type, # type: ignore
+        perception_type=perception_type,  # type: ignore
+        morphogen_type=morphogen_type,  # type: ignore
+        morphogen_params=morphogen_params,
         update_width=update_width,
         update_depth=update_depth,
-        update_prob=1.0,
-        alive_index=None,
-        num_dev_steps=(10, 15),
+        update_prob=update_prob,
+        alive_index=3 if growing else None,
+        num_dev_steps=dev_steps if len(dev_steps) == 2 else dev_steps[0],
+        decay_t_min=decay_t_min,
+        decay_tau=decay_tau,
+        morphogen_noise=morphogen_noise,
+        morphogen_noise_mode=morphogen_noise_mode,  # type: ignore
         key=jax_key,
     )
 
-    # siren_decoder = eqx.nn.Conv2d(
-    #     in_channels=hidden_state+4, out_channels=3, kernel_size=1, key=jax_key
-    # )
-
-    param_count = sum(x.size for x in jax.tree.leaves(pm_nca) if isinstance(x, jax.Array))
-    _logger.info(f"Initialised model {str(pm_nca)}. Number of parameters: {param_count}.")
+    param_count = sum(x.size for x in jax.tree.leaves(nca) if isinstance(x, jax.Array))
+    _logger.info(f"Initialised model {str(nca)}. Number of parameters: {param_count}.")
 
     # Setting up training
     _logger.info("Setting up training...")
     if use_lr_schedule:
-        schedule = cyclic_linear_schedule(
-            min_lr=1e-7,
-            max_lr=learning_rate,
-            half_cycle_length=schedule_half_cycle,
-            scale=cycle_scale
-        )
+        # schedule = cyclic_linear_schedule(
+        #     min_lr=1e-7,
+        #     max_lr=learning_rate,
+        #     half_cycle_length=schedule_half_cycle,
+        #     scale=cycle_scale
+        # )
+        schedule = optax.cosine_decay_schedule(learning_rate, training_iters // 2)
     else:
         schedule = optax.constant_schedule(learning_rate)
 
-    # optim = optax.chain(
-    #     # clipping
-    #     optax.clip(1.0),
-    #     # optax.clip_by_global_norm(1.0),
-    #     optax.adamw(schedule, b1=0.9, b2=0.999),
-    # )
     optim = optax.chain(
         # clipping
         optax.clip_by_block_rms(1.0),
-        optax.sgd(schedule, nesterov=True, momentum=0.95)
+        optax.sgd(schedule, nesterov=True, momentum=0.9)
+        # optax.adam(schedule, b1=0.95, b2=0.9995)
     )
-    opt_state = optim.init(eqx.filter(pm_nca, eqx.is_array))
-
-    # decoder_optim = optax.chain(
-    #     # clipping
-    #     optax.clip_by_block_rms(1.0),
-    #     optax.sgd(schedule, nesterov=True, momentum=0.95)
-    # )
-    # decoder_optim_state = optim.init(eqx.filter(pm_nca, eqx.is_array))
+    opt_state = optim.init(eqx.filter(nca, eqx.is_array))
 
     def compute_loss(
         model: Callable,
         batch: tuple[Float[Array, "BSE"], Float[Array, "B4HW"]],
         key: jax.Array
     ) -> Float:
-        inputs, targets = batch
-        preds, _ = jax.vmap(model)(inputs, jr.split(key, len(inputs)))
-        return jnp.sum(optax.l2_loss(preds, inputs)) / len(inputs)
+        inputs, _ = batch
+        # preds, _ = jax.vmap(model)(inputs, jr.split(key, len(inputs)))
+        # return jnp.sum(optax.l2_loss(preds, inputs)) / len(inputs)
+        preds, dev_path = jax.vmap(model)(inputs, jr.split(key, len(inputs)))
+        B, S = dev_path.shape[:2]
+        min_s = dev_steps[0]
+        targets = np.repeat(inputs[:, None], repeats=S - min_s, axis=1)
+        return jnp.sum(optax.l2_loss(dev_path[:, min_s:, :4], targets)) / (B * S)
 
     @eqx.filter_jit(donate='all')
     def train_step(
@@ -170,18 +184,31 @@ def main(
         key: jax.Array
     ) -> Float:
         inputs, _ = batch
-        max_steps_eval = lambda i, k: model(i, k, steps=15)
-        min_steps_eval = lambda i, k: model(i, k, steps=1)
-        preds, _ = jax.vmap(max_steps_eval)(inputs, jr.split(key, len(inputs)))
+        max_dev_steps = max(dev_steps) if isinstance(dev_steps, (tuple, list)) else dev_steps
+        max_steps_eval = lambda i, k: model(i, k, steps=max_dev_steps)
+        preds, dev_path = jax.vmap(max_steps_eval)(inputs, jr.split(key, len(inputs)))
         loss = jnp.sum(optax.l2_loss(preds, inputs))
-        preds, _ = jax.vmap(min_steps_eval)(inputs, jr.split(key, len(inputs)))
-        siren_loss = jnp.sum(optax.l2_loss(preds, inputs))
-        return loss, siren_loss
+        return loss
 
     # Setting up checkpoint manager
     best_ckpt_mng = CheckpointManager(save_folder, mode='min', best_fn='val_mse', frozen=False)
     best_ckpt_mng.init_(reset=True)  # WARNING: This will erase the folder
-    # periodic_ckpt_mng = CheckpointManager(save_folder, save_freq=1)
+    # periodic_ckpt_mng = CheckpointManager(
+    #     save_folder,
+    #     save_freq=1,
+    #     max_checkpoints=training_iters // val_freq
+    # )
+
+    save_folder = Path(save_folder)
+    (save_folder / 'config.json').write_text(json.dumps(config, indent=2, default=str))
+
+    def plot_model_recons(model, suffix):
+        inputs = np.stack([val_ds[i][0] for i in range(min(len(val_ds), 20))])
+        recons, dev_path = jax.vmap(model)(inputs, jr.split(jax_key, len(inputs)))
+        fig = plot_examples(recons, w=5, format='NCHW')
+        fig.savefig(save_folder / f"examples_{suffix}.png")  # type: ignore
+        plt.close(fig)
+        plt.close(fig)
 
     # Sharding
     batch_sharding, model_sharding = get_sharding_specs()
@@ -191,14 +218,14 @@ def main(
         shard_batch = lambda b: b
 
     if model_sharding is not None:
-        pm_nca = filter_put(pm_nca, model_sharding)
+        nca = filter_put(nca, model_sharding)
 
     # Training
     _logger.info("Done. Training is starting...")
 
     for i, batch in zip(pbar := trange(training_iters), cycle(train_loader)):
         jax_key, step_key = jr.split(jax_key)
-        pm_nca, opt_state, train_loss = train_step(pm_nca, opt_state, shard_batch(batch), step_key)
+        nca, opt_state, train_loss = train_step(nca, opt_state, shard_batch(batch), step_key)
         train_loss, lr_at_step = train_loss.item(), schedule(i)
         pbar.set_postfix_str(
             f"iter: {i}; loss: {format_float(train_loss)}, lr: {format_float(lr_at_step)}"
@@ -206,28 +233,23 @@ def main(
         run.log({"train_mse": train_loss, "lr": lr_at_step})
 
         if (i + 1) % val_freq == 0:
-            val_loss, siren_loss, total_examples, val_key = 0.0, 0.0, 0, step_key
+            val_loss, total_examples, val_key = 0.0, 0, step_key
             for batch in tqdm(val_loader, leave=False):
                 val_key, step_key = jr.split(val_key)
-                metrics = val_step(pm_nca, batch, step_key)
-                val_loss += metrics[0].item()
-                siren_loss += metrics[1].item()
+                val_loss += val_step(nca, batch, step_key).item()
                 total_examples += len(batch[0])
             val_loss /= total_examples
-            siren_loss /= total_examples
-            best_ckpt_mng.save(i, pm_nca, {'val_mse': val_loss})
-            # periodic_ckpt_mng.save(i, lca)
-            run.log({"val_mse": val_loss, 'siren_loss': siren_loss})
+            best_ckpt_mng.save(i, nca, {'val_mse': val_loss})
+            # periodic_ckpt_mng.save(i, nca)
+            # plot_model_recons(nca, f"iter-{i}")
+            run.log({"val_mse": val_loss})
 
     # Evaluating model
     _logger.info("Training completed. Evaluating best model...")
     save_folder = Path(save_folder)
-    best_model = best_ckpt_mng.best_ckpt(pm_nca)
-    inputs = np.stack([dataset[i][0] for i in range(len(dataset))])
-
-    recons, dev_path = jax.vmap(best_model)(inputs, jr.split(jax_key, len(inputs)))
-    plot_examples(recons, w=5, format='NCHW').savefig(save_folder / "full-examples.png")
-    plot_examples(dev_path[:, 0, :3], w=5, format='NCHW').savefig(save_folder / "siren-examples.png")
+    # periodic_ckpt_mng.manager.wait_until_finished()
+    best_model = best_ckpt_mng.best_ckpt(nca)
+    plot_model_recons(best_model, "best")
     _logger.info("Done. Script is terminating.")
 
 
@@ -245,28 +267,60 @@ if __name__ == "__main__":
         help="Path to the dataset file."
     )
     parser.add_argument(
-        "--latent_size",
-        type=int,
-        default=64,
-        help="Size of the latent representation used to condition the NCA.",
+        "--dataset_path",
+        type=str,
+        default=None,
+        help="Path to the dataset folder."
     )
     parser.add_argument(
-        "--siren_width",
-        type=int,
-        default=64,
-        help="Width of the SIREN model used to initialise the developmental canvas."
+        "--targets",
+        type=str,
+        nargs='+',
+        default='all',
     )
     parser.add_argument(
-        "--siren_depth",
+        "--target_size",
         type=int,
-        default=2,
-        help="Depth of the SIREN model used to initialise the developmental canvas.",
+        default=40,
+    )
+    parser.add_argument(
+        "--pad_width",
+        type=int,
+        default=0,
     )
     parser.add_argument(
         "--hidden_state",
         type=int,
         default=12,
         help="Number of hideen units in the NCA."
+    )
+    parser.add_argument(
+        "--perception_type",
+        type=str,
+        default="sobel-with-laplace",
+        help="Perception function used in the NCA."
+    )
+    parser.add_argument(
+        "--morphogen_type",
+        type=str,
+        nargs='+',
+        default="mixed",
+        help="Morphogen pattern(s) used in the NCA. "
+            "Pass multiple types to combine them (e.g. --morphogen_type gaussian sinusoidal)."
+    )
+    parser.add_argument(
+        "--morphogen_params",
+        type=json.loads,
+        default=None,
+        help="JSON string of morphogen parameters. For a single morphogen type, pass params directly "
+            '(e.g. \'{"sigma": 2.0}\'). For multiple types, pass a dict keyed by morphogen name '
+            "(e.g. '{\"gaussian\": {\"sigma\": 2.0}, \"sinusoidal\": {\"channels\": 6}}')."
+    )
+    parser.add_argument(
+        "--init_type",
+        type=str,
+        default='central',
+        help="Function to intialise the NCA state."
     )
     parser.add_argument(
         "--update_width",
@@ -282,11 +336,21 @@ if __name__ == "__main__":
         help="Depth of the update layers in the NCA model."
     )
     parser.add_argument(
+        "--update_prob",
+        type=float,
+        default=1.0,
+        help="Update probability."
+    )
+    parser.add_argument(
         "--dev_steps",
         type=int,
         nargs="*",
         default=10,
         help="Depth of the update layers in the NCA model."
+    )
+    parser.add_argument(
+        "--growing",
+        action='store_true',
     )
     parser.add_argument(
         "--batch_size", "--bs",
@@ -348,12 +412,48 @@ if __name__ == "__main__":
         help="Folder to save the training logs and model checkpoints."
     )
     parser.add_argument(
+        "--decay_t_min",
+        type=float,
+        default=0.0,
+        help="Step t_min at which morphogen temporal decay begins."
+    )
+    parser.add_argument(
+        "--decay_tau",
+        type=float,
+        default=None,
+        help="Time constant tau for morphogen temporal decay exp(-(t - t_min)/tau). None disables temporal decay."
+    )
+    parser.add_argument(
+        "--morphogen_noise",
+        type=float,
+        default=0.0,
+        help="Standard deviation of Gaussian noise added to morphogen fields. 0.0 disables noise."
+    )
+    parser.add_argument(
+        "--morphogen_noise_mode",
+        type=str,
+        choices=["step", "static"],
+        default="step",
+        help="Whether morphogen noise is resampled each step ('step') or held fixed per rollout ('static')."
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed."
+    )
+    parser.add_argument(
         "--debug",
         action='store_true',
         default=False,
     )
 
     args = vars(parser.parse_args())
+
+    # Unwrap single morphogen type from list
+    if isinstance(args['morphogen_type'], list) and len(args['morphogen_type']) == 1:
+        args['morphogen_type'] = args['morphogen_type'][0]
+
     if args.pop('debug'):
         args['save_folder'] = "data/logs/temp"
         wandb_mode = 'disabled'
